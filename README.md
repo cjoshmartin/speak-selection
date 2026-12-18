@@ -43,4 +43,8 @@ The speed and voice you chose are in `~/.config/speak-selection/settings.json`. 
 - **Passwords:** if a password manager has put a password on the clipboard, the script leaves the clipboard alone.
 - **Holding S or A:** on the T480s, the Keyboard Layers app sends these same shortcuts when S or A is held. That setup isn't part of this project.
 
+## Licence
+
+MIT, see [`LICENSE`](LICENSE). Piper and the voices aren't included here and have their own licences: Piper is GPL-3.0-or-later, and each voice's licence is in its model card.
+
 Speech is by [Piper](https://pypi.org/project/piper-tts/), with voices from [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices).
