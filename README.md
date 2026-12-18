@@ -7,7 +7,9 @@ Reads highlighted text aloud on Omarchy, like Speak Selection on a Mac. The voic
 | Alt + Escape | Reads what's highlighted. Press again to stop. |
 | Alt + Shift + Escape | Reads what's highlighted, or selects everything in the window and reads that |
 
-The bar menu has play and stop, the speed, and a choice of voices.
+The bar menu has play and stop, the speed, and a choice of voices:
+
+<img src="screenshots/menu.png" width="330" alt="The Speak Selection menu, with a Read highlighted text button, a speed slider and a list of seven voices">
 
 ## Install or update
 
