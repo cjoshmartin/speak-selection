@@ -1,0 +1,6 @@
+[Unit]
+Description=Speak Selection voice, kept loaded for a quick start
+Requires=speak-selection-voice.socket
+
+[Service]
+ExecStart=%h/.local/share/uv/tools/piper-tts/bin/python -I %h/.local/lib/speak-selection/voice-server.py

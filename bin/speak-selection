@@ -1,0 +1,225 @@
+#!/bin/bash
+# Read the highlighted text aloud, like Speak Selection on a Mac.
+#
+#   speak-selection                 start reading, or stop if already reading
+#   speak-selection all             read the highlighted text, or select all and read it; or stop
+#   speak-selection speed 1.2       set the speed (0.5 to 2.0, 1.0 is normal)
+#   speak-selection voice <id>      use a downloaded voice
+#   speak-selection download <id>   download a voice from the list below, then use it
+#   speak-selection status          print the current state as JSON (for the bar menu)
+
+PIPER="$HOME/.local/bin/piper"
+VOICES="${SPEAK_SELECTION_VOICES:-$HOME/.local/share/piper-voices}"
+CONFIG="${SPEAK_SELECTION_CONFIG:-$HOME/.config/speak-selection/settings.json}"
+RUN="${XDG_RUNTIME_DIR:?}/speak-selection"
+TEXT_FILE="$RUN/text"
+STATE_FILE="$RUN/state"
+UNIT="speak-selection"
+SELF="$(readlink -f "$0")"
+DEFAULT_VOICE="en_US-lessac-medium"
+VOICE_SOCK="${XDG_RUNTIME_DIR:?}/speak-selection-voice.sock"
+VOICE_CLIENT="$HOME/.local/lib/speak-selection/voice-client.py"
+
+# Voices offered in the menu: id|name|description|sha256 of .onnx|git hash of .onnx.json
+# All come from this fixed revision of Piper's voice collection, about 63 MB each.
+SOURCE="https://huggingface.co/rhasspy/piper-voices/resolve/890beba2eedb4aa016bdea94cd4f8b0b47dfd359"
+CATALOG="en_US-lessac-medium|Lessac|American woman|5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f|c67cea2c9a7a6501d89f7b2cdff411bc49e54a28
+en_US-amy-medium|Amy|American woman|cf9ccdec59f05adee47173f6fb4d89e8b0c5f30c178748d2572fe4efd1d2724c|6f9b52957f0d17a3a2b1716d1b028c8b37452b20
+en_US-ryan-medium|Ryan|American man|33b53106e049f68a51f014e4fa10bf5a04e0f7d6668692dc05228cc4554c1d71|be591cbb95711b1513695a8942143bc16237050e
+en_US-joe-medium|Joe|American man|abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2|90f6ac5044e52f9353bb80d0dd61839b89d89d26
+en_GB-cori-medium|Cori|British woman|2e0a55e140de672aa19b182602b407607bd2e6c35fc6020c0b1516053c02e995|a47e8f7e69350ede18e714dd08c4c96d769b81cf
+en_GB-alba-medium|Alba|Scottish woman|1f9da809b6da1ef4190bb5dd6cce4f4af803274539e9cf9e0693085150bac3d7|c565ce4419b62f4fa428215b8cdc6793b432cc21
+en_GB-alan-medium|Alan|British man|149984ff0aedb53d9d5a0051f5ce5d0532bca5237d7a8f16ec624d4d98904dd1|6177282f9bd5e3c726811414b76c659e1dad53ca"
+
+umask 077
+mkdir -p "$RUN"
+
+fail() { echo "$1" >&2; exit 1; }
+say_problem() { notify-send -a "Speak Selection" "Speak Selection" "$1"; exit 1; }
+installed() { [[ $1 =~ ^[A-Za-z0-9_-]+$ && -s $VOICES/$1.onnx && -s $VOICES/$1.onnx.json ]]; }
+
+speed() {
+  local s; s=$(jq -r '.speed // 1 | tonumber' "$CONFIG" 2>/dev/null)
+  LC_ALL=C awk -v s="${s:-1}" 'BEGIN { s += 0; if (s < 0.5 || s > 2) s = 1; printf "%.2f", s }'
+}
+
+voice() {
+  local v; v=$(jq -r '.voice // empty' "$CONFIG" 2>/dev/null)
+  installed "$v" && echo "$v" || echo "$DEFAULT_VOICE"
+}
+
+save() { # save speed voice
+  mkdir -p "$(dirname "$CONFIG")"
+  jq -n --argjson speed "$1" --arg voice "$2" '{speed: $speed, voice: $voice}' > "$CONFIG.tmp" &&
+    mv "$CONFIG.tmp" "$CONFIG"
+}
+
+status() {
+  local state=idle id name about
+  systemctl --user is-active --quiet "$UNIT" && state=speaking
+  [[ -e $STATE_FILE ]] || echo "$state" > "$STATE_FILE"
+  {
+    while IFS='|' read -r id name about _; do
+      installed "$id" && echo "$id|$name|$about|true" || echo "$id|$name|$about|false"
+    done <<< "$CATALOG"
+    # Voices added by hand show up under their file name.
+    for id in "$VOICES"/*.onnx; do
+      id=$(basename "$id" .onnx)
+      installed "$id" && ! grep -q "^$id|" <<< "$CATALOG" && echo "$id|$id||true"
+    done
+  } | jq -Rnc --arg state "$state" --argjson speed "$(speed)" --arg voice "$(voice)" '
+    { speaking: ($state == "speaking"), speed: $speed, voice: $voice,
+      voices: [inputs | split("|") | {id: .[0], name: .[1], about: .[2], installed: (.[3] == "true")}] }'
+}
+
+download() {
+  local row sha json_hash lang name quality base tmp
+  row=$(awk -F'|' -v id="$1" '$1 == id' <<< "$CATALOG")
+  [[ -n $row ]] || fail "That voice is not in the list."
+  IFS='|' read -r _ _ _ sha json_hash <<< "$row"
+  IFS='-' read -r lang name quality <<< "$1"
+  base="$SOURCE/en/$lang/$name/$quality/$1.onnx"
+  mkdir -p "$VOICES"
+  tmp=$(mktemp -d "$VOICES/.download.XXXXXX") || fail "Could not write to the voices folder."
+  trap "rm -rf '$tmp'" EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 100000000 --connect-timeout 15 --max-time 900 \
+    -o "$tmp/voice.onnx" "$base" -o "$tmp/voice.json" "$base.json" ||
+    fail "The download failed. Check your connection and try again."
+  [[ $(sha256sum < "$tmp/voice.onnx") == "$sha  -" ]] &&
+    [[ $({ printf 'blob %s\0' "$(stat -c %s "$tmp/voice.json")"; cat "$tmp/voice.json"; } | sha1sum) == "$json_hash  -" ]] ||
+    fail "The downloaded voice did not match its checksum, so it was discarded."
+  mv "$tmp/voice.json" "$VOICES/$1.onnx.json" && mv "$tmp/voice.onnx" "$VOICES/$1.onnx"
+}
+
+# Runs in the background: text -> Piper -> speakers.
+speak() {
+  local model rate length
+  echo speaking > "$STATE_FILE"
+  model="$VOICES/$(voice).onnx"
+  rate=$(jq -r .audio.sample_rate "$model.json")
+  length=$(LC_ALL=C awk -v s="$(speed)" 'BEGIN { printf "%.3f", 1 / s }')
+  python3 -I "$VOICE_CLIENT" "$VOICE_SOCK" "$model" "$length" "$TEXT_FILE"
+  [[ $? == 3 ]] || return 0
+  "$PIPER" -m "$model" --length-scale "$length" --sentence-silence 0.2 --output-raw -i "$TEXT_FILE" |
+    pw-cat --playback --raw --rate "$rate" --channels 1 --format s16 -
+}
+
+toggle() {
+  if systemctl --user is-active --quiet "$UNIT"; then
+    systemctl --user stop "$UNIT"
+    return
+  fi
+  warm_voice
+
+  # What is highlighted in this window right now, then the last highlight.
+  # Never the clipboard: that is not what was highlighted.
+  local text
+  if text=$(highlighted_now); then
+    start "$text"
+    return
+  fi
+  text=$(timeout 2 wl-paste --primary --no-newline --type text 2>/dev/null)
+  [[ -n ${text//[[:space:]]/} ]] || say_problem "Highlight some text first, then try again."
+  start "$text"
+}
+
+# Read what is highlighted in the focused window; if nothing is, select
+# everything there (Ctrl+A, sent the way Omarchy's own Select all does it) and
+# read that. Whether text is highlighted *now* is checked by copying it, since
+# the highlight remembered for middle-click can be stale. The clipboard is put
+# back exactly as it was, and a copied password is never touched.
+send_shortcut() { # mods key
+  hyprctl dispatch "hl.dsp.send_key_state({ mods = \"$1\", key = \"$2\", state = \"down\" })" >/dev/null
+  sleep 0.03
+  hyprctl dispatch "hl.dsp.send_key_state({ mods = \"$1\", key = \"$2\", state = \"up\" })" >/dev/null
+}
+
+highlighted_now() {
+  local types type saved="$RUN/clipboard" copy_mods="CTRL" text found="" i
+  # Omarchy puts the last copy back as soon as the clipboard is emptied, so a
+  # marker goes there instead, flagged as sensitive to keep it out of the history.
+  local marker="speak-selection-$$-$RANDOM$RANDOM"
+  types=$(timeout 1 wl-paste --list-types 2>/dev/null)
+  grep -qi passwordManagerHint <<< "$types" && return 1
+  rm -f "$saved"
+  if [[ -n $types ]]; then
+    type=$(grep -m1 -x 'text/plain;charset=utf-8' <<< "$types" || head -1 <<< "$types")
+    timeout 2 wl-paste --no-newline --type "$type" > "$saved" 2>/dev/null || rm -f "$saved"
+  fi
+  hyprctl activewindow -j 2>/dev/null | jq -e '[.tags[]? | sub("\\*$"; "")] | index("terminal")' >/dev/null && copy_mods="CTRL SHIFT"
+  printf '%s' "$marker" | wl-copy --sensitive --type text/plain >/dev/null 2>&1
+  for i in {1..10}; do
+    [[ $(timeout 1 wl-paste --no-newline --type text 2>/dev/null) == "$marker" ]] && break
+    sleep 0.01
+  done
+  send_shortcut "$copy_mods" C
+  for i in {1..15}; do
+    sleep 0.02
+    text=$(timeout 1 wl-paste --no-newline --type text 2>/dev/null)
+    [[ $text != "$marker" && -n ${text//[[:space:]]/} ]] && { found=1; break; }
+  done
+  if [[ -f $saved ]]; then
+    wl-copy --type "$type" < "$saved"
+    rm -f "$saved"
+  else
+    timeout 1 wl-copy --clear 2>/dev/null
+  fi
+  [[ -n $found ]] || return 1
+  printf '%s' "$text"
+}
+
+warm_voice() {
+  (python3 -I "$VOICE_CLIENT" "$VOICE_SOCK" "$VOICES/$(voice).onnx" 1 /dev/null --ping >/dev/null 2>&1 &)
+}
+
+read_all() {
+  if systemctl --user is-active --quiet "$UNIT"; then
+    systemctl --user stop "$UNIT"
+    return
+  fi
+  warm_voice
+  local text i
+  if text=$(highlighted_now); then
+    start "$text"
+    return
+  fi
+  timeout 2 wl-copy --primary --clear 2>/dev/null
+  send_shortcut CTRL A
+  for i in {1..30}; do
+    sleep 0.025
+    text=$(timeout 2 wl-paste --primary --no-newline --type text 2>/dev/null)
+    [[ -n ${text//[[:space:]]/} ]] && break
+  done
+  [[ -n ${text//[[:space:]]/} ]] || say_problem "This window didn't let me select its text. Highlight it yourself and press Alt + Esc."
+  start "$text"
+}
+
+start() {
+  local text=$1
+  # Rejoin sentences that were wrapped across lines, and drop blank lines.
+  printf '%s\n' "$text" | tr -d '\r' |
+    perl -CSD -0pe 's/[ \t]*\n[ \t]*(?=\p{Ll})/ /g; s/\n\s*\n+/\n/g; s/^\s+//' > "$TEXT_FILE"
+
+  systemd-run --user --quiet --collect --unit="$UNIT" \
+    --property=ExecStopPost="$SELF --finished" "$SELF" --speak ||
+    say_problem "Could not start speaking."
+}
+
+case "${1:-toggle}" in
+  toggle) toggle ;;
+  all) read_all ;;
+  status) status ;;
+  speed)
+    [[ ${2:-} =~ ^[0-9](\.[0-9]{1,2})?$ ]] && LC_ALL=C awk -v s="$2" 'BEGIN { exit !(s >= 0.5 && s <= 2) }' ||
+      fail "Speed must be between 0.5 and 2.0."
+    save "$2" "$(voice)" ;;
+  voice)
+    installed "${2:-}" || fail "That voice is not downloaded yet."
+    save "$(speed)" "$2" ;;
+  download)
+    installed "${2:-}" || download "${2:-}"
+    save "$(speed)" "$2" ;;
+  --speak) speak ;;
+  --finished) rm -f "$TEXT_FILE"; echo idle > "$STATE_FILE" ;;
+  *) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

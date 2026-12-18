@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "josh.speak-selection",
+  "name": "Speak Selection",
+  "version": "1.0.0",
+  "author": "Josh",
+  "description": "Read highlighted text aloud, with speed and voice controls.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Speak Selection",
+    "description": "Play or stop reading, and choose the speed and voice.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "tray"
+  }
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=Speak Selection voice (loads on first use)
+
+[Socket]
+ListenStream=%t/speak-selection-voice.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target
